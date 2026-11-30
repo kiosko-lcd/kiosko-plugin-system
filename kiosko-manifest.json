@@ -9,7 +9,7 @@
     "zh-Hant": "系統",
     "zh-Hans": "系统"
   },
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": {
     "en": "Machine vitals as a shared source, and a system health card.",
     "es": "Los vitales de la máquina como fuente compartida, y una tarjeta de salud del sistema.",
@@ -45,7 +45,8 @@
   ],
   "permissions": {
     "exec": [
-      "systemctl"
+      "systemctl",
+      "vm_stat"
     ],
     "files": [
       "/proc",

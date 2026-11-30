@@ -3,8 +3,9 @@
  * Nothing here throws: on a system that isn't Linux (or in a trimmed
  * container) whatever can't be read is left undefined and the cards simply
  * don't paint it. CPU usage falls back to `os.cpus()` times on macOS and
- * Windows; temperatures are Linux only.
+ * Windows; memory comes from `vm_stat` on macOS; temperatures are Linux only.
  */
+import { execFile } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import { readFile, statfs } from 'node:fs/promises';
 import { cpus, freemem, platform, totalmem } from 'node:os';
@@ -153,16 +154,91 @@ export function memAvailable(meminfo: string): number | null {
   return m ? Number(m[1]) * 1024 : null;
 }
 
-/** Used and total memory. "Used" leaves out caches on Linux (MemAvailable). */
-export async function readMemory(): Promise<{ used: number; total: number }> {
-  const total = totalmem();
+/** The page counts of `vm_stat` (macOS), by its labels lower-cased ("pages free", "file-backed pages"…), and its page size. */
+export function parseVmStat(text: string): { pageSize: number; pages: Record<string, number> } | null {
+  const size = /page size of (\d+) bytes/.exec(text);
+  if (!size) return null;
+  const pages: Record<string, number> = {};
+  for (const line of text.split('\n')) {
+    const m = /^"?([^":]+)"?:\s+(\d+)\.?\s*$/.exec(line.trim());
+    if (m) pages[m[1]!.trim().toLowerCase()] = Number(m[2]);
+  }
+  return { pageSize: Number(size[1]), pages };
+}
+
+/**
+ * Available memory on macOS from `vm_stat`, in bytes: what Activity Monitor
+ * leaves out of "Memory Used". Used is App Memory + Wired + Compressed, i.e.
+ *
+ *   used      = (active + inactive + speculative − file-backed − purgeable) + wired + occupied by compressor
+ *   available = total − used
+ *
+ * (active + inactive + speculative is every page in the queues, file-backed and
+ * anonymous; leaving out the file-backed ones and the purgeable leaves App
+ * Memory.) So file caches, inactive or not, count as available, like
+ * MemAvailable on Linux. `os.freemem()` counts only completely free pages, a
+ * few percent on a Mac that has been on a while. Without the file-backed
+ * count (older macOS) the free, inactive, speculative and purgeable pages are
+ * available. `total` is hw.memsize (`os.totalmem()`).
+ */
+export function vmStatAvailable(text: string, total: number): number | null {
+  const v = parseVmStat(text);
+  if (!v) return null;
+  const p = (k: string) => v.pages[k] ?? 0;
+  const bytes = (n: number) => n * v.pageSize;
+  if ('file-backed pages' in v.pages && 'pages active' in v.pages) {
+    const app = Math.max(0, p('pages active') + p('pages inactive') + p('pages speculative') - p('file-backed pages') - p('pages purgeable'));
+    const used = bytes(app + p('pages wired down') + p('pages occupied by compressor'));
+    return Math.min(total, Math.max(0, total - used));
+  }
+  if (!('pages free' in v.pages)) return null;
+  return Math.min(total, bytes(p('pages free') + p('pages inactive') + p('pages speculative') + p('pages purgeable')));
+}
+
+/** Runs `vm_stat` and gives its output (tests pass a fake). */
+export type VmStat = () => Promise<string>;
+const vmStat: VmStat = () =>
+  new Promise((resolve, reject) => {
+    execFile('vm_stat', { timeout: 5000 }, (err, stdout) => (err ? reject(err) : resolve(stdout)));
+  });
+
+/**
+ * The last `vm_stat` answer, reused for VM_STAT_REUSE_MS: both sources (the
+ * vitals every 5 s, the health card every 30 s) read memory, and neither poll
+ * should start a second `vm_stat` for the same moment. Calls while one runs share it.
+ */
+export const VM_STAT_REUSE_MS = 4000;
+let vmStatLast: { at: number; out: Promise<string | null> } | null = null;
+
+/** Forgets the last `vm_stat` answer (tests). */
+export function resetVmStat(): void {
+  vmStatLast = null;
+}
+
+async function darwinAvailable(total: number, run: VmStat, now: number): Promise<number | null> {
+  if (!vmStatLast || now - vmStatLast.at >= VM_STAT_REUSE_MS || now < vmStatLast.at) {
+    vmStatLast = { at: now, out: run().catch(() => null) };
+  }
+  const out = await vmStatLast.out;
+  return out === null ? null : vmStatAvailable(out, total);
+}
+
+/**
+ * Used and total memory. "Used" leaves out caches: MemAvailable on Linux,
+ * `vm_stat` on macOS (see vmStatAvailable); `os.freemem()` elsewhere.
+ */
+export async function readMemory(o: { os?: NodeJS.Platform; vmStat?: VmStat; now?: number; total?: number } = {}): Promise<{ used: number; total: number }> {
+  const total = o.total ?? totalmem();
+  const os = o.os ?? platform();
   let avail: number | null = null;
-  if (platform() === 'linux') {
+  if (os === 'linux') {
     try {
       avail = memAvailable(await readFile('/proc/meminfo', 'utf8'));
     } catch {
       // Use os.freemem().
     }
+  } else if (os === 'darwin') {
+    avail = await darwinAvailable(total, o.vmStat ?? vmStat, o.now ?? Date.now());
   }
   return { used: total - (avail ?? freemem()), total };
 }

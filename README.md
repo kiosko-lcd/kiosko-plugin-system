@@ -22,7 +22,7 @@ npm install --prefix ~/.config/kiosko/plugins kiosko-plugin-system
 
 ## What it does on your machine
 
-- **Runs**: `systemctl`.
+- **Runs**: `systemctl` (Linux), `vm_stat` (macOS, for the memory in use).
 - **Reads**: `/proc`, `/sys`.
 
 ## Widgets
